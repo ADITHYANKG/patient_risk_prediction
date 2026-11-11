@@ -106,3 +106,23 @@ secrets.*
 Thumbs.db
 desktop.ini
 ~$*
+
+# ---------------------------------------------------------------------
+# 7. From the Bitbucket default template (repo's initial commit)
+# ---------------------------------------------------------------------
+node_modules/
+dist/
+target/
+*.class
+*.jar
+*.war
+*.app
+*.exe
+*.log
+TEST*.xml
+*.mp4
+*.tiff
+*.avi
+*.flv
+*.mov
+*.wmv
