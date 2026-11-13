@@ -1,0 +1,9 @@
+# conda env create -f environment.yml   (same name and Python as the training server)
+name: disabledML
+channels:
+  - conda-forge
+dependencies:
+  - python=3.10
+  - pip
+  - pip:
+      - -r requirements.txt
