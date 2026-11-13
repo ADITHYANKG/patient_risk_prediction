@@ -35,7 +35,7 @@ Git history is permanent. Anything committed once stays in history even if it's 
    | `disability_global_cutof_period.ipynb` | 2, 32, 35, 40, 48, 53, 54 |
    | `disability_global_cutof_period_2.ipynb` | 2, 33, 36, 41, 51, 58, 59 |
    | `disability_onsetdate_logic.ipynb` | 17, 45, 49, 81, 104, 105 |
-   | `EDA/diag_eda.ipynb` | 5 |
+   | `eda/notebooks/diag_eda.ipynb` | 5 |
    | `High_cost2.ipynb` | 17, 36, 39, 40 |
    | `High_cost_advanced.ipynb` | 18, 84, 87, 88 |
    | `highcost_global_cutof_period.ipynb` | 1, 5, 12, 27, 41, 44, 52, 53, 55, 56, 64, 65, 73 |
@@ -46,10 +46,10 @@ Git history is permanent. Anything committed once stays in history even if it's 
    To re-check after editing:
 
    ```bash
-   grep -nE '\b10[0-9]{8}\b' */*.ipynb */*.py
+   grep -rnE --include='*.ipynb' --include='*.py' '\b10[0-9]{8}\b' highcost disability eda
    ```
 
-3. **`HIGHCOST/risk_similator.py`** hardcodes a real patient's feature row (`raw_dict`) with no identifiers. It is still one person's real record, so replace it with rounded or synthetic values, or get it approved.
+3. **`highcost/app/risk_simulator.py`** hardcodes a real patient's feature row (`raw_dict`) with no identifiers. It is still one person's real record, so replace it with rounded or synthetic values, or get it approved.
 4. **Get sign-off** from whoever owns the data (compliance / data owner) that the repo may live on Bitbucket, and confirm the workspace is company-managed.
 
 ---

@@ -2,15 +2,20 @@ from catboost import CatBoostClassifier, Pool
 import pandas as pd
 import streamlit as st
 import pickle
+from pathlib import Path
 
 # -------------------------------------------------
 # LOAD MODEL
 # -------------------------------------------------
-model = CatBoostClassifier()
-model.load_model("catboost_model.cbm")
+MODEL_DIR = Path(__file__).resolve().parent.parent / "models"
 
-feature_cols = pickle.load(open("feature_columns.pkl","rb"))
-categorical_features = pickle.load(open("cat_features.pkl","rb"))
+model = CatBoostClassifier()
+model.load_model(str(MODEL_DIR / "catboost_model.cbm"))
+
+with open(MODEL_DIR / "feature_columns.pkl", "rb") as f:
+    feature_cols = pickle.load(f)
+with open(MODEL_DIR / "cat_features.pkl", "rb") as f:
+    categorical_features = pickle.load(f)
 
 cat_idx = categorical_features
 cat_cols = [feature_cols[i] for i in cat_idx]
