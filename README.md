@@ -22,17 +22,29 @@ ADITHYAN_ML/
 │   ├── processed/                         # adi_cost/, visit_info_filtered*_parquet/
 │   └── reference/onset_mapping.csv
 ├── highcost/
+│   ├── config.yaml                        # ★ all settings: paths, $35K target, periods, split, model params
+│   ├── pipeline/                          # ★ the ML pipeline (Python package)
+│   │   ├── features.py                    #   SHARED by both phases: visits → patient-period features
+│   │   ├── data.py                        #   reads parquet/CSV; samples patients (laptop mode)
+│   │   ├── train.py                       #   PHASE 1: features → time split → CatBoost → models/runs/<run>/
+│   │   ├── evaluate.py                    #   PHASE 1: test metrics, plots, SHAP → reports/runs/<run>/
+│   │   ├── predict.py                     #   PHASE 2: visits → risk + top reasons
+│   │   ├── metrics.py                     #   threshold analysis helpers
+│   │   └── synthetic.py                   #   fake visits (no real patients) for demos and tests
+│   ├── app/risk_simulator.py              # PHASE 2: Streamlit app (edit visits → what-if → risk + SHAP)
+│   ├── tests/                             # pytest: feature logic, no-leakage, train→predict, app
 │   ├── notebooks/
-│   │   ├── highcost_global_cutof_period.ipynb # ★ latest: calendar periods from 2017-01-01, target >$35K; saves model
+│   │   ├── highcost_global_cutof_period.ipynb # original notebook the pipeline was extracted from
 │   │   └── experiments/
 │   │       ├── main.ipynb                     # v1: per-visit target (>$50K in next 183 days), CatBoost
 │   │       ├── main_lighgbm.ipynb             # same target, LightGBM comparison
 │   │       ├── High_cost2.ipynb               # DS 102 + patients active ≥2023; writes visit_info_filtered_parquet/
 │   │       ├── High_cost_advanced.ipynb       # + ICU / transplant / age-bucket features
 │   │       └── main_catboost_period_wise.ipynb# patient × 6-month period, target = next period >$50K
-│   ├── app/risk_simulator.py              # Streamlit "what-if" risk simulator for the latest model
-│   ├── models/                            # catboost_model.cbm (not in git) + feature_columns.pkl / cat_features.pkl
-│   └── reports/                           # result_*.md + screenshots
+│   ├── models/                            # production model: catboost_model.cbm (not in git), feature_columns.pkl,
+│   │   │                                  #   cat_features.pkl, model_meta.json (threshold, settings, metrics)
+│   │   └── runs/                          # every training run (not in git); promote one with --promote
+│   └── reports/                           # result_*.md + screenshots; runs/ = generated reports (not in git)
 ├── disability/
 │   ├── notebooks/
 │   │   ├── disability_onsetdate_logic.ipynb   # ★ latest: onset-date / 180-day window, XGBoost
@@ -75,24 +87,46 @@ Ask the project owner for access to the data location.
 
 ## Setup
 
-Python 3.10+ (the notebooks were run in a conda env with a CUDA GPU).
+The models were trained on a remote server in the conda env **`disabledML`** (Python 3.10). Recreate it anywhere with:
 
 ```bash
-conda create -n patientml python=3.11 -y
-conda activate patientml
-pip install pandas polars pyarrow numpy scikit-learn catboost xgboost lightgbm \
-            matplotlib seaborn shap joblib streamlit jupyter nbstripout
+conda env create -f environment.yml     # creates "disabledML" with requirements.txt
+conda activate disabledML
 ```
 
-GPU: several notebooks set `task_type="GPU"` (CatBoost) or `device="cuda"` (XGBoost). Change to CPU if no GPU is available.
+Run every command below **from the repository root**.
 
-### Run the high-cost risk simulator
+## High-cost project: how it runs
 
-Needs `highcost/models/catboost_model.cbm` (not in git; get it from secure storage, or produce it by running the latest high-cost notebook):
-
-```bash
-streamlit run highcost/app/risk_simulator.py
 ```
+ PHASE 1 · TRAINING (server, or laptop on a sample)        PHASE 2 · INFERENCE (laptop is enough)
+ data/processed/adi_cost                                    visits of a patient (CSV / parquet / app)
+   → features.py (shared) → time split                        → features.py (same code)
+   → train.py → evaluate.py                                    → predict.py → risk + SHAP reasons
+   → highcost/models/runs/<run>/  ──(--promote)──► highcost/models/ ──► app/risk_simulator.py
+```
+
+| Step | Command | Where |
+|---|---|---|
+| Train (full data) | `python -m highcost.pipeline.train` | server |
+| Train (laptop) | `python -m highcost.pipeline.train --sample-frac 0.05` (≈2 min, 16 GB RAM) | laptop |
+| Make a run the production model | add `--promote` (old model is backed up to `models/backups/`) | either |
+| Evaluate on the test period | `python -m highcost.pipeline.evaluate [--model-dir highcost/models/runs/<run>] [--sample-frac 0.05]` | either |
+| Score patients from a file | `python -m highcost.pipeline.predict --input visits.csv --output predictions.csv` | laptop |
+| App (what-if simulator) | `streamlit run highcost/app/risk_simulator.py` | laptop |
+| Demo data (no real patients) | `python -m highcost.pipeline.synthetic --patients 200 --out data/sample/synthetic_visits.csv` | laptop |
+| Tests | `python -m pytest` | either |
+
+- **The app and predict** need `highcost/models/catboost_model.cbm`. It's not in git, so copy it from the server or secure storage.
+- **The app's default mode** uses synthetic patients, so it can be demoed without patient data.
+- **Changing settings:** edit [highcost/config.yaml](highcost/config.yaml), not the code. `task_type: auto` uses a GPU when CatBoost finds one, otherwise the CPU.
+- **Feature consistency:** inference always uses the model's own settings from `model_meta.json` (period anchor, CCSR codes, threshold), so features match how that model was trained.
+
+**Pipeline vs. the notebook.** The pipeline reproduces the notebook's features. The server model scored through it gets test AUC 0.776 / 0.784 / 0.788 on three 5% patient samples, against 0.788 in the notebook. Two changes are deliberate:
+1. **Validation period:** a validation period is held out for early stopping and the threshold, so the test period is scored only once.
+2. **`svc_group`:** it is kept as a feature. The notebook lost it to the alias bug.
+
+The disability project still runs from its notebooks (it needs `device="cuda"` → `"cpu"` on machines without an NVIDIA GPU).
 
 ---
 
@@ -123,13 +157,9 @@ The rows use different targets, units and test windows, so they are **not direct
 **HIGHCOST**
 - "Next period" means the next period *with a visit*, not the next calendar period, and rows with no later visit are dropped.
 - `chronic_burden` sums chronic codes including `9` (unknown) in the latest notebook.
-- In the latest notebook, `svc_group` is overwritten by mistake (`alias("fin_class")`) and dropped, which loses the ICU/transplant signal.
+- In the latest notebook, `svc_group` is overwritten by mistake (`alias("fin_class")`) and dropped, which loses the ICU/transplant signal. *(Fixed in `highcost/pipeline`; the current server model still lacks it until retrained.)*
 - `High_cost2` / `High_cost_advanced` keep only patients active from 2023 on (selection on the future). History features are built separately in train and test.
-- `risk_simulator.py`:
-  - Derived features (`cost_per_visit`, means, std, 6- and 12-period sums) are not recomputed when sliders move.
-  - `num_visits` ignores ED visits.
-  - The 0.5 cut-off is applied to uncalibrated probabilities.
-  - The baseline record is a real test-set row.
+- `risk_simulator.py`: *rewritten (Nov 2026).* It now recomputes every feature from editable visits through the shared pipeline, so the stale-derived-feature and ED-visit bugs are gone. It also no longer contains a real patient's row. Still open: the threshold is applied to uncalibrated probabilities.
 
 **DISABILITY**
 - In `onsetdate_logic`, negatives use the 180-day window before their *last* visit, while positives use the window before onset. This timing difference can leak the label. `finclass_group` (payer) is still a feature.

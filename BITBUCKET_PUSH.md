@@ -49,7 +49,7 @@ Git history is permanent. Anything committed once stays in history even if it's 
    grep -rnE --include='*.ipynb' --include='*.py' '\b10[0-9]{8}\b' highcost disability eda
    ```
 
-3. **`highcost/app/risk_simulator.py`** hardcodes a real patient's feature row (`raw_dict`) with no identifiers. It is still one person's real record, so replace it with rounded or synthetic values, or get it approved.
+3. ~~`highcost/app/risk_simulator.py` hardcodes a real patient's feature row.~~ Done (Nov 2026): the app now uses synthetic patients or an uploaded file. The old version with the real row is still in git history (commit `e00545a`). If this repo will ever leave the company, rewrite that history or start a fresh repository.
 4. **Get sign-off** from whoever owns the data (compliance / data owner) that the repo may live on Bitbucket, and confirm the workspace is company-managed.
 
 ---
