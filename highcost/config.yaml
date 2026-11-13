@@ -1,0 +1,85 @@
+# High-cost prediction — shared settings for training (phase 1) and inference (phase 2).
+# Paths are relative to the repository root.
+
+paths:
+  visits: data/processed/adi_cost      # visit-level parquet folder (patient data, not in git)
+  model_dir: highcost/models           # the model the app / predict.py use ("production")
+  runs_dir: highcost/models/runs       # every training run is saved here; promote with --promote
+  reports_dir: highcost/reports/runs   # evaluation reports
+
+data:
+  sample_frac: 1.0      # share of PATIENTS to load. Server: 1.0. Laptop (16 GB): 0.05–0.10
+  seed: 42
+
+features:
+  global_cutoff: "2017-01-01"   # period 0 starts here (first admit date in the data)
+  period_months: 6
+  high_cost_threshold: 35000    # target = next period's total charges > this
+  top_n_ccsr: 200               # most frequent CCSR categories turned into 0/1 flags
+  numerical:
+    - period_total_cost
+    - num_visits
+    - cost_lag1
+    - cost_lag2
+    - cost_lag3
+    - cost_lag4
+    - cost_lag3_sum
+    - cost_lag6_sum
+    - cost_lag12_sum
+    - cost_lag3_mean
+    - cost_change_1
+    - cost_lag3_std
+    - cost_per_visit
+    - visit_lag3_sum
+    - visit_lag6_sum
+    - visit_lag12_sum
+    - visit_lag3_mean
+    - los_sum
+    - los_lag3_sum
+    - los_lag6_sum
+    - los_lag3_mean
+    - ip_visits
+    - op_visits
+    - ed_visits
+    - age_max
+    - chronic1
+    - chronic2
+    - chronic3
+    - chronic4
+    - chronic5
+    - chronic_burden
+    - chronic1_lag3_sum
+    - chronic2_lag3_sum
+    - chronic3_lag3_sum
+    - chronic4_lag3_sum
+    - chronic5_lag3_sum
+    - chronic1_lag6_sum
+    - is_pre
+    - has_mcc
+  # CCSR flag columns are added automatically after the numerical ones.
+  categorical:
+    - patient_sex
+    - svc_group        # was lost in the notebook (alias bug); new training runs include it
+    - finclass_group
+    - dschg_group
+
+split:              # time-based, counted back from the latest labelled period
+  test_periods: 2   # same test window as the notebook (PERIOD >= max-1)
+  val_periods: 1    # NEW: early stopping + threshold choice use this, not the test set
+
+model:
+  iterations: 800
+  learning_rate: 0.05
+  depth: 6
+  early_stopping_rounds: 50
+  random_seed: 42
+  task_type: auto   # auto = GPU if CatBoost sees one, else CPU
+  thread_count: -1
+
+evaluate:
+  threshold_grid: [0.05, 0.95, 0.05]   # start, stop, step
+  shap_sample: 20000                   # rows used for the SHAP summary plot
+
+predict:
+  default_threshold: 0.5   # used when the model has no model_meta.json threshold
+  top_reasons: 5

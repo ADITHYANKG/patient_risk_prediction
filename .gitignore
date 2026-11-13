@@ -65,6 +65,11 @@ mlflow.db
 lightning_logs/
 *.tfevents*
 hospital_ml_output*/
+# Pipeline outputs: training runs (models trained on patient data), model
+# backups, and generated evaluation reports. Commit a report only after review.
+**/models/runs/
+**/models/backups/
+**/reports/runs/
 
 # ---------------------------------------------------------------------
 # 4. Python / Jupyter
