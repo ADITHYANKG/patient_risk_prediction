@@ -29,9 +29,12 @@ ADITHYAN_ML/
 │   │   ├── train.py                       #   PHASE 1: features → time split → CatBoost → models/runs/<run>/
 │   │   ├── evaluate.py                    #   PHASE 1: test metrics, plots, SHAP → reports/runs/<run>/
 │   │   ├── predict.py                     #   PHASE 2: visits → risk + top reasons
-│   │   ├── metrics.py                     #   threshold analysis helpers
+│   │   ├── metrics.py                     #   thresholds, calibration (Platt), threshold options table
+│   │   ├── registry.py                    #   versioning: list / promote / rollback, SHA-256 check
+│   │   ├── monitor.py                     #   drift (PSI) + accuracy monitoring of new periods
 │   │   └── synthetic.py                   #   fake visits (no real patients) for demos and tests
 │   ├── app/risk_simulator.py              # PHASE 2: Streamlit app (edit visits → what-if → risk + SHAP)
+│   ├── app/auth.py                        #   login (SSO / password) + audit log
 │   ├── tests/                             # pytest: feature logic, no-leakage, train→predict, app
 │   ├── notebooks/
 │   │   ├── highcost_global_cutof_period.ipynb # original notebook the pipeline was extracted from
@@ -58,7 +61,8 @@ ADITHYAN_ML/
 │   └── Admit_disch.ipynb                  # admit/discharge date quality checks
 ├── tools/
 │   ├── strip_notebook_outputs.py          # git filter: strips notebook outputs on commit
-│   └── converter.py                       # .ipynb → .py converter utility
+│   ├── converter.py                       # .ipynb → .py converter utility
+│   └── check_repo_safety.py               # CI: no data/models/secrets/notebook outputs in git
 ├── archive/disability_prediction_model_hhc/  # earlier project (02_clean_visit_info, research notebooks); not maintained
 ├── README.md
 ├── BITBUCKET_PUSH.md                      # how to publish this repo safely
@@ -94,6 +98,11 @@ conda env create -f environment.yml     # creates "disabledML" with requirements
 conda activate disabledML
 ```
 
+An existing `disabledML` env created before requirements.txt listed pytest needs
+`pip install -r requirements.txt` once. On Windows, if PowerShell says `streamlit` / `conda`
+is not recognized, run `conda init powershell` once (or use the Anaconda Prompt), or call the
+env's Python directly: `& "$env:USERPROFILE\anaconda3\envs\disabledML\python.exe" -m streamlit run ...`.
+
 Run every command below **from the repository root**.
 
 ## High-cost project: how it runs
@@ -110,21 +119,59 @@ Run every command below **from the repository root**.
 |---|---|---|
 | Train (full data) | `python -m highcost.pipeline.train` | server |
 | Train (laptop) | `python -m highcost.pipeline.train --sample-frac 0.05` (≈2 min, 16 GB RAM) | laptop |
-| Make a run the production model | add `--promote` (old model is backed up to `models/backups/`) | either |
 | Evaluate on the test period | `python -m highcost.pipeline.evaluate [--model-dir highcost/models/runs/<run>] [--sample-frac 0.05]` | either |
+| List runs / production model | `python -m highcost.pipeline.registry list` | either |
+| Make a run the production model | `python -m highcost.pipeline.registry promote highcost/models/runs/<run>` (or `train --promote`) | either |
+| Undo the last promotion | `python -m highcost.pipeline.registry rollback` | either |
+| Drift + accuracy check | `python -m highcost.pipeline.monitor [--input <new visits>]` (exit code 1 = alert) | server |
 | Score patients from a file | `python -m highcost.pipeline.predict --input visits.csv --output predictions.csv` | laptop |
 | App (what-if simulator) | `streamlit run highcost/app/risk_simulator.py` | laptop |
 | Demo data (no real patients) | `python -m highcost.pipeline.synthetic --patients 200 --out data/sample/synthetic_visits.csv` | laptop |
 | Tests | `python -m pytest` | either |
+| Repo safety check (also in CI) | `python tools/check_repo_safety.py` | either |
 
 - **The app and predict** need `highcost/models/catboost_model.cbm`. It's not in git, so copy it from the server or secure storage.
 - **The app's default mode** uses synthetic patients, so it can be demoed without patient data.
 - **Changing settings:** edit [highcost/config.yaml](highcost/config.yaml), not the code. `task_type: auto` uses a GPU when CatBoost finds one, otherwise the CPU.
 - **Feature consistency:** inference always uses the model's own settings from `model_meta.json` (period anchor, CCSR codes, threshold), so features match how that model was trained.
 
-**Pipeline vs. the notebook.** The pipeline reproduces the notebook's features. The server model scored through it gets test AUC 0.776 / 0.784 / 0.788 on three 5% patient samples, against 0.788 in the notebook. Two changes are deliberate:
-1. **Validation period:** a validation period is held out for early stopping and the threshold, so the test period is scored only once.
-2. **`svc_group`:** it is kept as a feature. The notebook lost it to the alias bug.
+**Pipeline vs. the notebook.** The feature code started as a copy of the notebook (the notebook model scored through it got test AUC 0.776 / 0.784 / 0.788 on three 5% samples vs 0.788 in the notebook). These changes are deliberate:
+1. **Validation period:** early stopping, calibration and the threshold use a held-out validation period, so the test period is scored only once.
+2. **`svc_group`:** kept as a feature. The notebook lost it to the alias bug.
+3. **Target = next *calendar* period (Dec 2026).** No visits in the next 6 months = $0 = not high-cost. Before, patients who did not come back were dropped, so the model never saw them. A label also needs its next period fully observed: the data ends 2025-11-30, so period 17 (Jul–Dec 2025) is incomplete and labels run up to period 15.
+4. **Duplicates (Dec 2026):** exact duplicate rows are dropped (~600 in `adi_cost`, compared on every column read, discharge date included). The ~129K groups sharing MRN + admit + discharge date are **kept**: 98.6% differ in charges and most in diagnosis or visit type, so they are separate same-day encounters, not copies.
+5. **Chronic code 9 = unknown (Dec 2026):** counts as 0 in `chronic1..5` and `chronic_burden` (it was added as 9).
+6. **Calibrated scores (Dec 2026):** Platt scaling fitted on the validation period, so "20% risk" means about 20 in 100. It does not change the ranking or AUC.
+
+**Effect (5% laptop sample, same test window, periods 14–15, positive rate 8.6%):**
+
+| Model | Test AUC | PR-AUC | Calibration error (ECE) |
+|---|---|---|---|
+| Production notebook model (full data; its training overlaps this window) | 0.800 | 0.352 | 0.184 |
+| Pipeline with the fixes, 5% sample, run `20261207_112654_laptop_5pct_v2` | **0.810** | **0.367** | **0.003** |
+
+The numbers are lower than the notebook's 0.788 / 0.477 table because the target now includes patients who do not come back (positive rate 8.6% instead of 15.4%). PR-AUC is 4.3× the base rate, up from 2.9×.
+
+### Taking a model to production
+
+1. **Retrain on the full data (server):** `python -m highcost.pipeline.train --run-name full`, then `python -m highcost.pipeline.evaluate --model-dir highcost/models/runs/<run>`.
+2. **Choose the threshold with the business.** The evaluation report has a table under *Choosing a threshold*: how many patients get flagged per 1,000, how many of those flags are right, and how many high-cost patients are missed. If they choose something other than the best-F1 threshold, set `"threshold"` in that run's `model_meta.json` before promoting.
+3. **Promote:** `python -m highcost.pipeline.registry promote highcost/models/runs/<run> --note "..."`. Commit `highcost/models/registry.jsonl` and `model_meta.json`.
+4. **Monitor:** schedule `python -m highcost.pipeline.monitor` on the server (cron / Task Scheduler) after each data refresh. Reports go to `highcost/reports/monitoring/`; exit code 1 means an alert. PSI compares the latest complete period with the model's test window (`reference_profile.json`, written at training).
+
+**Versioning.** Each run records the SHA-256 of its model file, the git commit and dirty flag, the full config, the data window and library versions in `model_meta.json`. The app and `predict` refuse a model file whose hash does not match. Promotions and rollbacks are appended to `highcost/models/registry.jsonl`, which holds no patient data and is committed.
+
+**CI** ([bitbucket-pipelines.yml](bitbucket-pipelines.yml)) runs on every push and pull request. It runs the repo safety check (no data, model, secret or notebook-output files in git) and the tests on synthetic data. Enable it once under *Repository settings → Pipelines*.
+
+### Running the app on a shared server
+
+Without login settings the app runs open, which is fine for a laptop with synthetic data. On a server:
+- set `HIGHCOST_REQUIRE_AUTH=1`, so the app refuses to start without a login method;
+- **single sign-on (recommended):** copy [.streamlit/secrets.toml.example](.streamlit/secrets.toml.example) to `.streamlit/secrets.toml` and fill in your identity provider (e.g. Microsoft Entra ID). Optionally limit access with `allowed_domains` / `allowed_emails`;
+- or a shared password: `HIGHCOST_AUTH=password` and `HIGHCOST_APP_PASSWORD=...`;
+- serve it over HTTPS (reverse proxy) on the internal network only.
+
+Logins, failed logins, uploads and viewed patients are written to `logs/app_audit.jsonl` (path: `HIGHCOST_AUDIT_LOG`). The log records the user, time and kind of action, never MRNs or file contents.
 
 The disability project still runs from its notebooks (it needs `device="cuda"` → `"cpu"` on machines without an NVIDIA GPU).
 
@@ -152,14 +199,15 @@ The rows use different targets, units and test windows, so they are **not direct
 - The test set is used as `eval_set` for early stopping, and thresholds are tuned on it. A separate time-based validation split is needed.
 - Absolute paths (`C:\hospital_ml_output`, `C:\ADITHYAN_ML\...`) and GPU-only settings.
 - Several notebooks were executed out of order, so saved outputs don't match the code.
-- 145K exact duplicate visits (same MRN, admit and discharge) are never removed.
+- 145K exact duplicate visits (same MRN, admit and discharge) are never removed. *(Pipeline: exact duplicate rows are dropped; in `adi_cost` most same-MRN/admit/discharge rows are distinct encounters and are kept, see above.)*
 
 **HIGHCOST**
-- "Next period" means the next period *with a visit*, not the next calendar period, and rows with no later visit are dropped.
-- `chronic_burden` sums chronic codes including `9` (unknown) in the latest notebook.
+- "Next period" means the next period *with a visit*, not the next calendar period, and rows with no later visit are dropped. *(Fixed in the pipeline, Dec 2026.)*
+- `chronic_burden` sums chronic codes including `9` (unknown) in the latest notebook. *(Fixed in the pipeline, Dec 2026.)*
+- History (lag) features still count back over periods *with a visit* (`cost_lag1` = the previous period with a visit, however long ago), as in the notebook.
 - In the latest notebook, `svc_group` is overwritten by mistake (`alias("fin_class")`) and dropped, which loses the ICU/transplant signal. *(Fixed in `highcost/pipeline`; the current server model still lacks it until retrained.)*
 - `High_cost2` / `High_cost_advanced` keep only patients active from 2023 on (selection on the future). History features are built separately in train and test.
-- `risk_simulator.py`: *rewritten (Nov 2026).* It now recomputes every feature from editable visits through the shared pipeline, so the stale-derived-feature and ED-visit bugs are gone. It also no longer contains a real patient's row. Still open: the threshold is applied to uncalibrated probabilities.
+- `risk_simulator.py`: *rewritten (Nov 2026).* It now recomputes every feature from editable visits through the shared pipeline, so the stale-derived-feature and ED-visit bugs are gone. It also no longer contains a real patient's row. Models trained by the pipeline give calibrated probabilities. The current production (notebook) model does not; the app labels its scores as uncalibrated.
 
 **DISABILITY**
 - In `onsetdate_logic`, negatives use the 180-day window before their *last* visit, while positives use the window before onset. This timing difference can leak the label. `finclass_group` (payer) is still a feature.

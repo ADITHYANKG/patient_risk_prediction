@@ -22,7 +22,7 @@ from sklearn.metrics import precision_recall_curve, roc_curve
 
 from .config import load_config, resolve
 from .data import load_visits
-from .metrics import summarize, threshold_table
+from .metrics import calibration_report, capacity_table, summarize, threshold_table
 from .predict import HighCostPredictor
 from .train import labelled_dataset, split_by_period
 
@@ -65,6 +65,21 @@ def _curves_plot(y, p, table, path) -> None:
     plt.close(fig)
 
 
+def _reliability_plot(raw_table, cal_table, calibrated: bool, path) -> None:
+    fig, ax = plt.subplots(figsize=(5, 5))
+    ax.plot([0, 1], [0, 1], "--", color="grey", label="perfect")
+    ax.plot(raw_table["mean_predicted"], raw_table["observed_rate"], "o-", label="raw model score")
+    if calibrated:
+        ax.plot(cal_table["mean_predicted"], cal_table["observed_rate"], "o-", label="calibrated")
+    ax.set(title="Reliability (test, 10 equal-size bins)", xlabel="Predicted risk",
+           ylabel="Observed high-cost rate")
+    ax.legend()
+    ax.grid(alpha=0.3)
+    fig.tight_layout()
+    fig.savefig(path, dpi=120)
+    plt.close(fig)
+
+
 def _shap_plot(predictor: HighCostPredictor, X, path, n: int, seed: int) -> list[tuple[str, float]]:
     if len(X) > n:
         X = X.sample(n, random_state=seed)
@@ -98,7 +113,7 @@ def evaluate(cfg: dict, model_dir=None, sample_frac: float | None = None, visits
         _log(f"Loading visits (sample_frac={sample_frac})")
         visits = load_visits(resolve(cfg["paths"]["visits"]), sample_frac, cfg["data"]["seed"])
     eval_cfg = dict(cfg, features=predictor.features_cfg)
-    labelled, _ = labelled_dataset(visits, eval_cfg, ccsr_codes=bundle.ccsr_codes)
+    labelled, _, window = labelled_dataset(visits, eval_cfg, ccsr_codes=bundle.ccsr_codes)
     del visits
     _, _, test, bounds = split_by_period(labelled, cfg["split"]["val_periods"], cfg["split"]["test_periods"])
     del labelled
@@ -107,22 +122,30 @@ def evaluate(cfg: dict, model_dir=None, sample_frac: float | None = None, visits
     _log(f"Test period {bounds['test']}: {len(y):,} rows, positive rate {y.mean():.3f}")
 
     p = predictor.predict_proba(X)
+    raw = predictor.predict_proba(X, calibrated=False)
+    cal_raw, rel_raw = calibration_report(y, raw)
+    cal, rel = calibration_report(y, p)
     thr = predictor.threshold
     main = summarize(y, p, thr)
     at_05 = summarize(y, p, 0.5)
     table = threshold_table(y, p, cfg["evaluate"]["threshold_grid"])
+    capacity = capacity_table(y, p, cfg["evaluate"]["stakeholder_thresholds"])
     _log(f"TEST AUC {main['auc']:.3f}  PR-AUC {main['pr_auc']:.3f}  "
          f"@{thr}: precision {main['precision']:.3f} recall {main['recall']:.3f} F1 {main['f1']:.3f}")
 
     _confusion_plot(main, out_dir / "confusion_matrix.png")
     _curves_plot(y, p, table, out_dir / "curves.png")
+    _reliability_plot(rel_raw, rel, predictor.is_calibrated, out_dir / "reliability.png")
     top = _shap_plot(predictor, X, out_dir / "shap_summary.png",
                      cfg["evaluate"]["shap_sample"], cfg["data"]["seed"])
     table.to_csv(out_dir / "threshold_table_test.csv", index=False)
+    capacity.to_csv(out_dir / "threshold_options_test.csv", index=False)
 
     result = {"model_dir": str(bundle.model_dir), "model_run": bundle.meta.get("run_id", "(no model_meta.json)"),
-              "sample_frac": sample_frac, "test_periods": bounds["test"], "threshold": thr,
-              "test": main, "test_at_0.5": at_05, "top_features": top}
+              "sample_frac": sample_frac, "test_periods": bounds["test"], "label_window": window,
+              "threshold": thr, "calibrated": predictor.is_calibrated,
+              "test": main | cal, "test_at_0.5": at_05, "test_uncalibrated": cal_raw,
+              "top_features": top}
     (out_dir / "metrics.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
 
     caveat = ("" if bundle.meta.get("threshold_source", "").startswith("best F1 on the validation")
@@ -136,7 +159,25 @@ def evaluate(cfg: dict, model_dir=None, sample_frac: float | None = None, visits
           f"| Threshold | {thr:.2f} | 0.50 |"]
     for k in ("auc", "pr_auc", "precision", "recall", "f1"):
         md.append(f"| {k} | {main[k]:.3f} | {at_05[k]:.3f} |")
-    md += ["", "![confusion](confusion_matrix.png)", "", "![curves](curves.png)", "",
+    md += ["", f"Labels: next calendar period; data ends {window['data_end']}, so labels run up to "
+           f"period {window['last_labelled_period']}.", "",
+           "## Calibration", "",
+           f"Scores are {'**calibrated** (Platt scaling on the validation period)' if predictor.is_calibrated else '**not calibrated** (raw model scores)'}. "
+           f"Mean predicted risk {p.mean():.3f} vs actual rate {y.mean():.3f}.", "",
+           "| | Brier | ECE |", "|---|---|---|",
+           f"| raw score | {cal_raw['brier']:.4f} | {cal_raw['ece']:.3f} |"]
+    if predictor.is_calibrated:
+        md.append(f"| calibrated | {cal['brier']:.4f} | {cal['ece']:.3f} |")
+    md += ["", "![reliability](reliability.png)", "",
+           "## Choosing a threshold (for the business decision)", "",
+           f"Per 1,000 patient-periods scored in the test window ({1000 * y.mean():.0f} of them actually become high-cost):", "",
+           "| Threshold | Flagged | Correct flags | Precision | Recall (caught) | Missed |", "|---|---|---|---|---|---|"]
+    md += [f"| {r.threshold:.2f} | {r.flagged_per_1000:.0f} | {r.correct_flags_per_1000:.0f} | {r.precision:.0%} | "
+           f"{r.recall:.0%} | {r.missed_per_1000:.0f} |" for r in capacity.itertuples()]
+    md += ["", "A lower threshold catches more high-cost patients but flags more who won't be. "
+           "Pick the row that matches how many patients the care team can review and what a "
+           "missed high-cost patient costs.", "",
+           "![confusion](confusion_matrix.png)", "", "![curves](curves.png)", "",
            "![shap](shap_summary.png)", "", "## Top features (mean |SHAP|)", ""]
     md += [f"{i + 1}. `{n}` — {v:.3f}" for i, (n, v) in enumerate(top[:10])]
     (out_dir / "report.md").write_text("\n".join(md) + "\n", encoding="utf-8")

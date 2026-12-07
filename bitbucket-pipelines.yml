@@ -1,0 +1,38 @@
+# CI for ADITHYAN_ML (Bitbucket Pipelines). Runs on every push and pull request.
+#   1. safety: no patient data, models, secrets or notebook outputs in git
+#   2. tests:  pytest on synthetic data (no patient data, no server model needed;
+#              tests that need highcost/models/catboost_model.cbm are skipped)
+# Enable once in Bitbucket: Repository settings -> Pipelines -> Settings -> Enable.
+image: python:3.10-slim
+
+definitions:
+  caches:
+    pip-ci: ~/.cache/pip
+  steps:
+    - step: &safety
+        name: Repository safety check
+        script:
+          - apt-get update -qq && apt-get install -y -qq git > /dev/null
+          - git config --global --add safe.directory "$BITBUCKET_CLONE_DIR"
+          - python tools/check_repo_safety.py
+    - step: &tests
+        name: Tests (synthetic data)
+        caches:
+          - pip-ci
+        script:
+          - apt-get update -qq && apt-get install -y -qq git libgomp1 > /dev/null
+          - git config --global --add safe.directory "$BITBUCKET_CLONE_DIR"
+          - pip install -q -r requirements.txt
+          - mkdir -p test-results
+          - python -m pytest --junitxml=test-results/pytest.xml
+
+pipelines:
+  default:
+    - parallel:
+        - step: *safety
+        - step: *tests
+  pull-requests:
+    '**':
+      - parallel:
+          - step: *safety
+          - step: *tests

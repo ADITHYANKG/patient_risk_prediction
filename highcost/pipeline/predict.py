@@ -2,7 +2,9 @@
 
     python -m highcost.pipeline.predict --input visits.csv --output predictions.csv
 
-For each patient, the score is for the period AFTER their latest period in the input.
+For each patient, the score is for the calendar period AFTER their latest period in
+the input. Scores are calibrated probabilities when the model has a calibration in
+model_meta.json (models trained by train.py); the notebook model's scores are raw.
 """
 from __future__ import annotations
 
@@ -19,11 +21,8 @@ from catboost import CatBoostClassifier, Pool
 
 from .config import features_for_model, load_config, resolve
 from .features import CCSR_CODE_RE, MRN, build_period_features, to_model_matrix
-
-MODEL_FILE = "catboost_model.cbm"
-FEATURES_FILE = "feature_columns.pkl"
-CAT_FILE = "cat_features.pkl"
-META_FILE = "model_meta.json"
+from .metrics import apply_calibration
+from .registry import CAT_FILE, FEATURES_FILE, META_FILE, MODEL_FILE, verify
 
 
 @dataclass
@@ -47,6 +46,10 @@ class ModelBundle:
     def threshold(self, default: float = 0.5) -> float:
         return float(self.meta.get("threshold", default))
 
+    @property
+    def calibration(self) -> dict | None:
+        return self.meta.get("calibration") or None
+
 
 def load_bundle(model_dir: str | Path) -> ModelBundle:
     model_dir = resolve(model_dir)
@@ -61,6 +64,7 @@ def load_bundle(model_dir: str | Path) -> ModelBundle:
     cat_idx = [int(i) for i in joblib.load(model_dir / CAT_FILE)]
     meta_path = model_dir / META_FILE
     meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+    verify(model_dir, meta)
     if model.feature_names_ and list(model.feature_names_) != feature_cols:
         raise ValueError(f"{FEATURES_FILE} does not match the features stored in {MODEL_FILE}")
     return ModelBundle(model, feature_cols, cat_idx, meta, model_dir)
@@ -88,11 +92,19 @@ class HighCostPredictor:
         return to_model_matrix(periods, self.bundle.feature_cols, self.bundle.cat_cols)
 
     # -- scoring -----------------------------------------------------------
-    def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
-        return self.bundle.model.predict_proba(Pool(X, cat_features=self.bundle.cat_idx))[:, 1]
+    @property
+    def is_calibrated(self) -> bool:
+        return self.bundle.calibration is not None
+
+    def predict_proba(self, X: pd.DataFrame, calibrated: bool = True) -> np.ndarray:
+        """Risk scores; calibrated probabilities when the model has a calibration."""
+        raw = self.bundle.model.predict_proba(Pool(X, cat_features=self.bundle.cat_idx))[:, 1]
+        return apply_calibration(raw, self.bundle.calibration) if calibrated else raw
 
     def shap_values(self, X: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
-        """Per-feature contributions in log-odds (CatBoost's built-in TreeSHAP)."""
+        """Per-feature contributions in log-odds of the RAW score (CatBoost's TreeSHAP).
+        Calibration rescales log-odds by a constant factor, so the ranking and sign of
+        the reasons are the same for the calibrated probability."""
         sv = self.bundle.model.get_feature_importance(
             Pool(X, cat_features=self.bundle.cat_idx), type="ShapValues")
         return sv[:, :-1], sv[:, -1]

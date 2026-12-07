@@ -4,17 +4,18 @@ import pytest
 
 from highcost.pipeline.config import load_config
 from highcost.pipeline.features import (MRN, add_target, build_period_features, feature_list,
-                                        to_model_matrix)
+                                        last_complete_period, to_model_matrix)
+from highcost.pipeline.train import label_window
 from highcost.pipeline.synthetic import make_synthetic_visits
 
 CFG = load_config()
 FEATS = CFG["features"]
 
 
-def visit(mrn, admit, charges, ptype="OP", los=0, ccsr="CIR007"):
+def visit(mrn, admit, charges, ptype="OP", los=0, ccsr="CIR007", chronic=(1, 0, 0, 0, 0)):
     return {MRN: mrn, "PATIENT_ADMIT_DATE": admit, "PATIENT_TOT_CHARGES": charges, "LOS": los,
             "PATIENT_TYPE": ptype, "AGEATADMIT": 60, "PATIENT_SEX": "F", "ISMEDICARE": 1,
-            **{f"IS_CHRONIC_{i}": 1 if i == 1 else 0 for i in range(1, 6)}, "IS_PRE": 0, "HAS_MCC": 0,
+            **{f"IS_CHRONIC_{i}": chronic[i - 1] for i in range(1, 6)}, "IS_PRE": 0, "HAS_MCC": 0,
             "svc_group": "Surgery", "finclass_group": "Medicare", "dschg_group": "Home",
             "PATIENT_DIAG_CCSR_1": ccsr, **{f"PATIENT_DIAG_CCSR_{i}": None for i in range(2, 6)}}
 
@@ -70,6 +71,47 @@ def test_no_future_leakage(one_patient):
 def test_target_is_next_period_cost(one_patient):
     t = add_target(build(one_patient), 35000)
     assert t["target_high_cost"].to_list() == [0, 1, 0, None]
+
+
+def test_target_uses_next_calendar_period_not_next_visit():
+    """Period 0 is followed by an EMPTY period 1, so its target is 0 ($0), even though
+    the patient's next visit (period 2) is expensive. The notebook would have said 1."""
+    visits = pl.DataFrame([visit("B", "2017-02-01", 100.0), visit("B", "2018-02-01", 50000.0),
+                           visit("C", "2017-02-01", 100.0)])        # C never comes back
+    t = add_target(build(visits), 35000, last_labelled_period=1).sort([MRN, "PERIOD"])
+    assert t.select(MRN, "PERIOD", "target_high_cost").rows() == [("B", 0, 0), ("B", 2, None), ("C", 0, 0)]
+
+
+def test_target_is_null_when_next_period_not_observed(one_patient):
+    t = add_target(build(one_patient), 35000, last_labelled_period=1)
+    assert t["target_high_cost"].to_list() == [0, 1, None, None]
+
+
+def test_label_window_needs_a_complete_next_period(one_patient):
+    # cutoff 2017-01-01, 6-month periods; real data ends 2025-11-30 -> period 17 is not complete
+    assert last_complete_period("2025-11-30", "2017-01-01", 6) == 16
+    assert last_complete_period("2025-12-31", "2017-01-01", 6) == 17
+    # one_patient's last visit 2018-09-01 is in period 3 (Jul-Dec 2018) -> complete up to 2
+    w = label_window(build(one_patient), FEATS)
+    assert (w["last_complete_period"], w["last_labelled_period"]) == (2, 1)
+    assert label_window(build(one_patient), dict(FEATS, data_end="2018-12-31"))["last_labelled_period"] == 2
+
+
+def test_exact_duplicate_rows_are_dropped_but_distinct_visits_kept():
+    a = visit("D", "2017-02-10", 100.0)
+    same_day_other_charge = visit("D", "2017-02-10", 300.0)
+    p = build(pl.DataFrame([a, a, same_day_other_charge]))
+    assert p["num_visits"].to_list() == [2]
+    assert p["period_total_cost"].to_list() == [400.0]
+    # identical except discharge date -> two different visits
+    rows = [dict(a, PATIENT_DISCH_DATE="2017-02-10"), dict(a, PATIENT_DISCH_DATE="2017-02-12")]
+    assert build(pl.DataFrame(rows))["num_visits"].to_list() == [2]
+
+
+def test_chronic_unknown_code_9_counts_as_zero():
+    visits = pl.DataFrame([visit("E", "2017-02-10", 100.0, chronic=(9, 1, 9, 0, 0))])
+    p = build(visits)
+    assert p.select("chronic1", "chronic2", "chronic3", "chronic_burden").row(0) == (0, 1, 0, 1)
 
 
 def test_model_matrix_matches_requested_columns():

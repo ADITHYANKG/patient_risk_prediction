@@ -70,6 +70,12 @@ hospital_ml_output*/
 **/models/runs/
 **/models/backups/
 **/reports/runs/
+**/reports/monitoring/
+# Drift reference profile: aggregates only, but derived from patient data like the model.
+# (highcost/models/registry.jsonl - the promotion history - IS committed.)
+**/models/reference_profile.json
+# App audit log (who used the app and when)
+logs/
 
 # ---------------------------------------------------------------------
 # 4. Python / Jupyter
@@ -100,6 +106,7 @@ env/
 *.pem
 secrets.*
 .streamlit/secrets.toml
+!.streamlit/secrets.toml.example
 
 # ---------------------------------------------------------------------
 # 6. Editor / OS

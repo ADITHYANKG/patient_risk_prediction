@@ -4,14 +4,20 @@ Both phases call the same functions, so a patient's features are computed
 identically when the model is trained and when it is used. The logic
 reproduces highcost/notebooks/highcost_global_cutof_period.ipynb, steps 1-5.
 
-Flow:  visits -> standardize -> period id -> clean -> CCSR flags
-       -> patient x period aggregation -> history (lag) features
-       -> [training only] next-period target
+Flow:  visits -> standardize -> period id -> clean (drop duplicate rows, chronic 9 -> 0)
+       -> CCSR flags -> patient x period aggregation -> history (lag) features
+       -> [training only] next CALENDAR period target
+
+Changes from the notebook (Dec 2026), on purpose:
+  * exact duplicate visit rows are dropped (same values in every column read);
+  * IS_CHRONIC_* code 9 ("unknown") counts as 0, not 9, in chronic1..5 and chronic_burden;
+  * the target is the next CALENDAR period (no visit = $0, so target 0), not the next
+    period that has a visit; labels whose next period is not fully observed are null.
 """
 from __future__ import annotations
 
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 import polars as pl
@@ -28,6 +34,12 @@ REQUIRED_COLUMNS = [
     "svc_group", "finclass_group", "dschg_group", *CCSR_COLS,
 ]
 
+# Optional columns: read when present, used only to tell real duplicate rows apart
+# (two visits identical in every required column but with different discharge dates
+# are different visits).
+DISCH = "PATIENT_DISCH_DATE"
+DEDUP_EXTRA_COLUMNS = [DISCH]
+
 _STRING_COLS = [MRN, "PATIENT_TYPE", "PATIENT_SEX", "svc_group", "finclass_group",
                 "dschg_group", *CCSR_COLS]
 _NUMERIC_COLS = {
@@ -39,6 +51,8 @@ _NUMERIC_COLS = {
     "IS_PRE": pl.Int64,
     "HAS_MCC": pl.Int64,
 }
+
+CHRONIC_UNKNOWN = 9                                  # IS_CHRONIC_* code for "unknown"
 
 CCSR_CODE_RE = re.compile(r"^[A-Za-z]{3}\d{3}$")   # e.g. CIR008; excludes "__MISSING__"
 MISSING_CATEGORY = "MISSING"
@@ -62,18 +76,19 @@ def standardize_visits(visits: pl.DataFrame | pd.DataFrame) -> pl.DataFrame:
     missing = [c for c in REQUIRED_COLUMNS if c not in visits.columns]
     if missing:
         raise ValueError(f"Visit data is missing required columns: {missing}")
-
-    admit_dtype = visits.schema[ADMIT]
-    if admit_dtype == pl.Utf8:
-        admit = pl.col(ADMIT).str.to_datetime(strict=False)
-    else:
-        admit = pl.col(ADMIT).cast(pl.Datetime("us"))
+    extra = [c for c in DEDUP_EXTRA_COLUMNS if c in visits.columns]
 
     return visits.select(
         [pl.col(c).cast(pl.Utf8) for c in _STRING_COLS]
         + [pl.col(c).cast(t, strict=False) for c, t in _NUMERIC_COLS.items()]
-        + [admit.cast(pl.Datetime("us")).alias(ADMIT)]
-    ).select(REQUIRED_COLUMNS)
+        + [_to_datetime(visits, c).alias(c) for c in (ADMIT, *extra)]
+    ).select(REQUIRED_COLUMNS + extra)
+
+
+def _to_datetime(visits: pl.DataFrame, col: str) -> pl.Expr:
+    if visits.schema[col] == pl.Utf8:
+        return pl.col(col).str.to_datetime(strict=False).cast(pl.Datetime("us"))
+    return pl.col(col).cast(pl.Datetime("us"))
 
 
 def add_period(df: pl.DataFrame, global_cutoff, period_months: int) -> pl.DataFrame:
@@ -86,11 +101,35 @@ def add_period(df: pl.DataFrame, global_cutoff, period_months: int) -> pl.DataFr
     return df.with_columns((month_diff // period_months).alias("PERIOD"))
 
 
+def period_of(day, global_cutoff, period_months: int) -> int:
+    """Period id of one date (same formula as add_period)."""
+    d, cutoff = _as_date(day), _as_date(global_cutoff)
+    return ((d.year - cutoff.year) * 12 + (d.month - cutoff.month)) // period_months
+
+
+def period_end(period: int, global_cutoff, period_months: int) -> date:
+    """Last calendar day of a period."""
+    cutoff = _as_date(global_cutoff)
+    months = cutoff.year * 12 + (cutoff.month - 1) + (period + 1) * period_months
+    return date(months // 12, months % 12 + 1, 1) - timedelta(days=1)
+
+
+def last_complete_period(data_end, global_cutoff, period_months: int) -> int:
+    """Latest period whose every day is covered by data ending on `data_end`."""
+    p = period_of(data_end, global_cutoff, period_months)
+    return p if _as_date(data_end) >= period_end(p, global_cutoff, period_months) else p - 1
+
+
 def clean_visits(df: pl.DataFrame) -> pl.DataFrame:
+    """Drop exact duplicate rows and rows without MRN/admit date; chronic code 9
+    (unknown) -> 0 so it is not counted as 9 chronic conditions."""
     return (
-        df.with_columns(
+        df.unique(maintain_order=True)
+        .with_columns(
             pl.col("PATIENT_TOT_CHARGES").fill_null(0),
             pl.col("LOS").cast(pl.Float64).fill_null(0),
+            *[pl.when(pl.col(c) == CHRONIC_UNKNOWN).then(0).otherwise(pl.col(c)).alias(c)
+              for c in CHRONIC_COLS],
         )
         .filter(pl.col(MRN).is_not_null() & pl.col(ADMIT).is_not_null())
         .with_columns(
@@ -150,6 +189,7 @@ def aggregate_periods(df: pl.DataFrame) -> pl.DataFrame:
 
     return df.group_by([MRN, "PERIOD"]).agg(
         pl.col(ADMIT).min().alias("period_date"),
+        pl.col(ADMIT).max().alias("period_last_date"),
         pl.col("PATIENT_TOT_CHARGES").sum().alias("period_total_cost"),
         pl.col("LOS").sum().alias("los_sum"),
         pl.len().alias("num_visits"),
@@ -218,14 +258,26 @@ def add_history_features(df: pl.DataFrame) -> pl.DataFrame:
 # ---------------------------------------------------------------------------
 # 5. Target (training only)
 # ---------------------------------------------------------------------------
-def add_target(df: pl.DataFrame, high_cost_threshold: float) -> pl.DataFrame:
-    """target_high_cost = 1 if the patient's NEXT period (with a visit) costs more than
-    the threshold. A patient's latest period has no next period -> target is null."""
+def add_target(df: pl.DataFrame, high_cost_threshold: float,
+               last_labelled_period: int | None = None) -> pl.DataFrame:
+    """target_high_cost = 1 if the patient's next CALENDAR period (PERIOD + 1) costs more
+    than the threshold. No visits in that period = $0 = target 0, so patients who stop
+    coming are kept as negatives instead of being dropped.
+
+    The target is null when PERIOD + 1 is not fully observed: PERIOD + 1 must be
+    <= last_complete (default: the latest period in `df`, i.e. it has no next period)."""
+    last_complete = int(df["PERIOD"].max()) if last_labelled_period is None else last_labelled_period + 1
+    nxt = df.select(MRN, (pl.col("PERIOD") - 1).alias("PERIOD"),
+                    pl.col("period_total_cost").alias("future_1p_cost"))
     return (
-        df.sort([MRN, "PERIOD"])
-        .with_columns(pl.col("period_total_cost").shift(-1).over(MRN).alias("future_1p_cost"))
-        .with_columns((pl.col("future_1p_cost") > high_cost_threshold).cast(pl.Int8)
-                      .alias("target_high_cost"))
+        df.join(nxt, on=[MRN, "PERIOD"], how="left")
+        .sort([MRN, "PERIOD"])
+        .with_columns(pl.col("future_1p_cost").fill_null(0.0))
+        .with_columns(
+            pl.when(pl.col("PERIOD") + 1 <= last_complete)
+            .then((pl.col("future_1p_cost") > high_cost_threshold).cast(pl.Int8))
+            .otherwise(None)
+            .alias("target_high_cost"))
     )
 
 

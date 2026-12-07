@@ -6,6 +6,7 @@ paths:
   model_dir: highcost/models           # the model the app / predict.py use ("production")
   runs_dir: highcost/models/runs       # every training run is saved here; promote with --promote
   reports_dir: highcost/reports/runs   # evaluation reports
+  monitoring_dir: highcost/reports/monitoring   # drift / accuracy monitoring reports
 
 data:
   sample_frac: 1.0      # share of PATIENTS to load. Server: 1.0. Laptop (16 GB): 0.05–0.10
@@ -14,7 +15,9 @@ data:
 features:
   global_cutoff: "2017-01-01"   # period 0 starts here (first admit date in the data)
   period_months: 6
-  high_cost_threshold: 35000    # target = next period's total charges > this
+  high_cost_threshold: 35000    # target = next CALENDAR period's total charges > this
+  data_end: null                # last day the data covers; null = latest admit date in the data.
+                                # A label needs the whole next period observed up to this date.
   top_n_ccsr: 200               # most frequent CCSR categories turned into 0/1 flags
   numerical:
     - period_total_cost
@@ -76,9 +79,19 @@ model:
   task_type: auto   # auto = GPU if CatBoost sees one, else CPU
   thread_count: -1
 
+calibration:
+  enabled: true     # Platt scaling fitted on the validation period -> scores are probabilities
+
 evaluate:
-  threshold_grid: [0.05, 0.95, 0.05]   # start, stop, step
+  threshold_grid: [0.01, 0.95, 0.01]   # start, stop, step (best-F1 threshold search)
+  stakeholder_thresholds: [0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.50, 0.60]
   shap_sample: 20000                   # rows used for the SHAP summary plot
+
+monitor:
+  psi_warn: 0.10        # population stability index: > warn = watch
+  psi_alert: 0.25       #                             > alert = drift alert (exit code 1)
+  top_features: 20      # drift alerts only for the most important features
+  max_auc_drop: 0.05    # alert when AUC on the latest labelled period falls this far below test AUC
 
 predict:
   default_threshold: 0.5   # used when the model has no model_meta.json threshold

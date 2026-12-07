@@ -6,7 +6,7 @@ from pathlib import Path
 
 import polars as pl
 
-from .features import MRN, REQUIRED_COLUMNS, standardize_visits
+from .features import DEDUP_EXTRA_COLUMNS, MRN, REQUIRED_COLUMNS, standardize_visits
 
 _HASH_BUCKETS = 1_000_000
 
@@ -28,7 +28,9 @@ def scan_visits(path: str | Path) -> pl.LazyFrame:
 def load_visits(path: str | Path, sample_frac: float = 1.0, seed: int = 42) -> pl.DataFrame:
     """Load visits; with sample_frac < 1 keep that share of PATIENTS (all their visits),
     chosen by a stable hash of the MRN so the same patients are picked every run."""
-    lf = scan_visits(path).select(REQUIRED_COLUMNS)
+    lf = scan_visits(path)
+    available = lf.collect_schema().names()
+    lf = lf.select(REQUIRED_COLUMNS + [c for c in DEDUP_EXTRA_COLUMNS if c in available])
     if sample_frac < 1.0:
         keep = int(sample_frac * _HASH_BUCKETS)
         lf = lf.filter(pl.col(MRN).cast(pl.Utf8).hash(seed) % _HASH_BUCKETS < keep)
